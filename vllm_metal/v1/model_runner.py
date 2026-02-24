@@ -11,6 +11,7 @@ Optimized for performance with:
 """
 
 import hashlib
+import inspect
 import math
 import os
 import time
@@ -498,6 +499,21 @@ class MetalModelRunner:
         if _PREFIX_CACHE_ENABLED:
             self._prefix_cache = PrefixCacheManager()
 
+        # Metal-native attention capture (vllm-hook compatibility path).
+        self._hook_flag = os.environ.get("VLLM_HOOK_FLAG")
+        self._hook_dir = os.environ.get("VLLM_HOOK_DIR")
+        self._run_id_file = os.environ.get("VLLM_RUN_ID")
+        self._hookq_mode = os.environ.get("VLLM_HOOKQ_MODE", "all_tokens")
+        self._tp_rank = int(os.environ.get("VLLM_TP_RANK", "0"))
+        self._hook_layer_to_heads = self._parse_layer_heads_env(
+            os.environ.get("VLLM_HOOK_LAYER_HEADS", "")
+        )
+        self._hook_layers = set(self._hook_layer_to_heads.keys())
+        self._qk_run_cache: dict[str, dict[str, Any]] = {}
+        self._qk_observed_layers: dict[str, set[str]] = {}
+        self._qk_layer_call_counts: dict[str, dict[str, int]] = {}
+        self._supports_qk_capture_callback: bool | None = None
+
     def _is_vlm_model(self) -> bool:
         """Check if the model is a vision-language model (VLM).
 
@@ -529,6 +545,7 @@ class MetalModelRunner:
                     f"Model loaded from cache in {load_time:.3f}s: {model_name}"
                 )
                 self._extract_model_args()
+                self._detect_qk_capture_callback_support()
                 return
 
         # Load model using appropriate backend
@@ -551,6 +568,7 @@ class MetalModelRunner:
             _model_cache[model_name] = (self.model, self.tokenizer)
 
         self._extract_model_args()
+        self._detect_qk_capture_callback_support()
         load_time = time.time() - start_time
         logger.info(f"Model loaded in {load_time:.2f}s: {model_name}")
 
@@ -611,6 +629,229 @@ class MetalModelRunner:
             return model_output.logits
         # mlx-lm returns logits directly
         return model_output
+
+    def _detect_qk_capture_callback_support(self) -> None:
+        """Detect whether loaded model forward accepts qk_capture_callback."""
+        call_fn = getattr(self.model, "__call__", None)
+        if call_fn is None:
+            self._supports_qk_capture_callback = False
+            return
+
+        try:
+            sig = inspect.signature(call_fn)
+        except (TypeError, ValueError):
+            # Unknown signature; keep fallback probing in _forward_model.
+            self._supports_qk_capture_callback = None
+            return
+
+        params = sig.parameters.values()
+        has_named_param = any(p.name == "qk_capture_callback" for p in params)
+        has_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+        self._supports_qk_capture_callback = has_named_param or has_kwargs
+        logger.info(
+            "Detected model qk_capture_callback support: %s",
+            self._supports_qk_capture_callback,
+        )
+
+    @staticmethod
+    def _parse_layer_heads_env(layer_heads: str) -> dict[int, list[int]]:
+        """Parse VLLM_HOOK_LAYER_HEADS into {layer_idx: [head_idx, ...]}."""
+        result: dict[int, list[int]] = {}
+        for part in layer_heads.split(";"):
+            part = part.strip()
+            if not part:
+                continue
+            if ":" not in part:
+                continue
+            layer_str, heads_str = part.split(":", 1)
+            layer_idx = int(layer_str)
+            head_indices = sorted([int(h) for h in heads_str.split(",") if h])
+            result[layer_idx] = head_indices
+        return result
+
+    def _qk_capture_enabled(self) -> bool:
+        """Whether Metal-native Q/K capture is configured and currently active."""
+        if not self._hook_dir or not self._hook_flag or not self._run_id_file:
+            return False
+        if not os.path.exists(self._hook_flag):
+            return False
+        if not os.path.exists(self._run_id_file):
+            return False
+        if not self._hook_layers:
+            return False
+        return True
+
+    def _active_run_id(self) -> str | None:
+        if not self._run_id_file or not os.path.exists(self._run_id_file):
+            return None
+        with open(self._run_id_file, "r") as f:
+            ids = [ln.strip() for ln in f.read().splitlines() if ln.strip()]
+        if not ids:
+            return None
+        return ids[-1]
+
+    def _qk_config(self) -> dict[str, Any]:
+        num_h = int(self.model_args.get("num_attention_heads") or self.model_args.get("n_heads") or 32)
+        num_kv = int(
+            self.model_args.get("num_key_value_heads")
+            or self.model_args.get("n_kv_heads")
+            or num_h
+        )
+        hidden = int(self.model_args.get("hidden_size") or self.model_args.get("dim") or 4096)
+        head_dim = int(self.model_args.get("head_dim") or (hidden // num_h))
+        attn_mult = float(
+            self.model_args.get("attention_multiplier") or (1 / math.sqrt(head_dim))
+        )
+        return {
+            "num_attention_heads": num_h,
+            "num_key_value_heads": num_kv,
+            "hidden_size": hidden,
+            "head_dim": head_dim,
+            "attention_multiplier": attn_mult,
+        }
+
+    def _to_torch_cpu(self, arr: mx.array) -> torch.Tensor:
+        return mlx_to_torch(arr.astype(mx.float32), device=torch.device("cpu")).detach().cpu()
+
+    @staticmethod
+    def _canonical_attn_layer_name(layer_idx: int) -> str:
+        return f"model.layers.{layer_idx}.self_attn.attn"
+
+    @staticmethod
+    def _cache_layer_name(layer_idx: int) -> str:
+        return f"layers.{layer_idx}.self_attn"
+
+    def _capture_qk(
+        self,
+        layer_idx: int,
+        layer_name_or_queries: str | mx.array,
+        queries_or_keys: mx.array,
+        keys: mx.array | None = None,
+    ) -> None:
+        """Capture Q/K for a single attention layer callback."""
+        # Original callback shape:
+        # _capture_qk(layer_idx, queries, keys)
+        # New callback shape:
+        # _capture_qk(layer_idx, layer_name, queries, keys)
+        if keys is None:
+            layer_name = self._canonical_attn_layer_name(layer_idx)
+            queries = layer_name_or_queries  # type: ignore[assignment]
+            keys = queries_or_keys
+        else:
+            layer_name = str(layer_name_or_queries)
+            queries = queries_or_keys
+
+        if not self._qk_capture_enabled():
+            return
+        if layer_idx not in self._hook_layers:
+            return
+        run_id = self._active_run_id()
+        if not run_id:
+            return
+
+        q_flat = queries.transpose(0, 2, 1, 3).reshape(queries.shape[0], queries.shape[2], -1)
+        k_flat = keys.transpose(0, 2, 1, 3).reshape(keys.shape[0], keys.shape[2], -1)
+
+        q_t = self._to_torch_cpu(q_flat)
+        k_t = self._to_torch_cpu(k_flat)
+
+        cache = self._qk_run_cache.get(run_id)
+        if cache is None:
+            cache = {"config": self._qk_config(), "qk_cache": {}}
+            self._qk_run_cache[run_id] = cache
+
+        canonical_name = layer_name or self._canonical_attn_layer_name(layer_idx)
+        observed = self._qk_observed_layers.get(run_id)
+        if observed is None:
+            observed = set()
+            self._qk_observed_layers[run_id] = observed
+        observed.add(canonical_name)
+
+        calls = self._qk_layer_call_counts.get(run_id)
+        if calls is None:
+            calls = {}
+            self._qk_layer_call_counts[run_id] = calls
+        calls[canonical_name] = calls.get(canonical_name, 0) + 1
+
+        module_name = self._cache_layer_name(layer_idx)
+        layer_cache = cache["qk_cache"].get(module_name)
+        if layer_cache is None:
+            layer_cache = {"q": [], "k_all": [], "layer_num": layer_idx}
+            cache["qk_cache"][module_name] = layer_cache
+
+        bs = q_t.shape[0]
+        for i in range(bs):
+            if self._hookq_mode == "all_tokens":
+                layer_cache["q"].append(q_t[i])
+            elif self._hookq_mode == "last_token":
+                layer_cache["q"].append(q_t[i, -1, :])
+            else:
+                raise NotImplementedError(f"Unsupported hookq mode: {self._hookq_mode}")
+            layer_cache["k_all"].append(k_t[i])
+
+    def _flush_qk_cache(self) -> None:
+        if not self._hook_dir:
+            return
+        if not self._qk_capture_enabled():
+            return
+        run_id = self._active_run_id()
+        if not run_id:
+            return
+
+        observed = sorted(self._qk_observed_layers.get(run_id, set()))
+        requested = sorted(
+            [self._canonical_attn_layer_name(layer_idx) for layer_idx in self._hook_layers]
+        )
+        if not observed:
+            raise RuntimeError(
+                "Metal native hook capture was enabled but observed no runtime "
+                f"layer callbacks. Requested layers: {requested}"
+            )
+
+        missing = sorted(set(requested) - set(observed))
+        if missing:
+            raise RuntimeError(
+                "Metal native hook capture missing requested layers. "
+                f"Missing: {missing}; observed: {observed}"
+            )
+
+        logger.info("Observed Q/K capture on layers: %s", observed)
+        layer_calls = self._qk_layer_call_counts.get(run_id, {})
+        if layer_calls:
+            logger.info("Q/K capture call counts by layer: %s", layer_calls)
+
+        cache = self._qk_run_cache.get(run_id)
+        if not cache:
+            return
+        run_dir = os.path.join(self._hook_dir, run_id, f"tp_rank_{self._tp_rank}")
+        os.makedirs(run_dir, exist_ok=True)
+        torch.save(cache, os.path.join(run_dir, "qk.pt"))
+
+    def _forward_model(self, input_ids: mx.array, cache: list[AnyCache] | list[BatchKVCache | ArraysCache]) -> Any:
+        """Forward helper that attempts model-level Q/K callback capture."""
+        # Original model call:
+        # return self.model(input_ids, cache=cache)
+        if self._supports_qk_capture_callback is False:
+            return self.model(input_ids, cache=cache)
+
+        try:
+            out = self.model(
+                input_ids,
+                cache=cache,
+                qk_capture_callback=self._capture_qk,
+            )
+            self._supports_qk_capture_callback = True
+            return out
+        except TypeError as e:
+            if "qk_capture_callback" in str(e):
+                if self._supports_qk_capture_callback is None:
+                    logger.info(
+                        "Model does not accept qk_capture_callback; "
+                        "falling back to standard forward path."
+                    )
+                self._supports_qk_capture_callback = False
+                return self.model(input_ids, cache=cache)
+            raise
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         """Get KV cache specification.
@@ -699,7 +940,9 @@ class MetalModelRunner:
         # Run a small dummy inference
         try:
             dummy_tokens = mx.array([[1, 2, 3]], dtype=mx.int32)
-            output = self.model(dummy_tokens)
+            # Original:
+            # output = self.model(dummy_tokens)
+            output = self._forward_model(dummy_tokens, cache=make_prompt_cache(self.model))
             logits = self._extract_logits(output)
             mx.eval(logits)
             logger.info("Model warm-up complete")
@@ -869,14 +1112,19 @@ class MetalModelRunner:
             else:
                 # Cache miss: process prefix first, cache it, then last token
                 prefix_ids = mx.array([prefix], dtype=mx.int32)
-                _ = self.model(prefix_ids, cache=cache)
+                # Original:
+                # _ = self.model(prefix_ids, cache=cache)
+                _ = self._forward_model(prefix_ids, cache=cache)
                 self._prefix_cache.insert(prefix, cache)
                 cached_prefix_len = len(prefix)
 
         # Prefill: process remaining tokens (always at least the last token)
         tokens_to_process = token_ids[cached_prefix_len:]
         input_ids = mx.array([tokens_to_process], dtype=mx.int32)
-        model_output = self.model(input_ids, cache=cache)
+        # Original:
+        # model_output = self.model(input_ids, cache=cache)
+        model_output = self._forward_model(input_ids, cache=cache)
+        self._flush_qk_cache()
 
         logits = self._extract_logits(model_output)
 
@@ -954,7 +1202,10 @@ class MetalModelRunner:
         batched_input = mx.array(last_tokens, dtype=mx.int32)[:, None]
 
         # === SINGLE FORWARD PASS FOR ALL REQUESTS ===
-        model_output = self.model(batched_input, cache=batch_cache)
+        # Original:
+        # model_output = self.model(batched_input, cache=batch_cache)
+        model_output = self._forward_model(batched_input, cache=batch_cache)
+        self._flush_qk_cache()
         logits = self._extract_logits(model_output)
 
         # Extract next token logits
@@ -1037,7 +1288,10 @@ class MetalModelRunner:
             last_token = state.token_ids[-1] if state.token_ids else 0
             input_ids = mx.array([[last_token]], dtype=mx.int32)
 
-            model_output = self.model(input_ids, cache=state.cache)
+            # Original:
+            # model_output = self.model(input_ids, cache=state.cache)
+            model_output = self._forward_model(input_ids, cache=state.cache)
+            self._flush_qk_cache()
             logits = self._extract_logits(model_output)
             last_logits = logits[:, -1, :]
 
