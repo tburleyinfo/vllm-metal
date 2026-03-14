@@ -48,6 +48,7 @@ from vllm.v1.sample.metadata import SamplingMetadata
 from vllm.v1.sample.sampler import Sampler
 
 from vllm_metal.config import get_config
+from vllm_metal.forward_context import set_metal_forward_context
 from vllm_metal.kv_cache_dtype import infer_kv_cache_dtype_from_model
 from vllm_metal.paged_attention_common import (
     OffsetCache,
@@ -779,6 +780,7 @@ class MetalModelRunner:
         # vLLM v1 async scheduling calls sample_tokens after execute_model.
         # Keep the latest execution output so sample_tokens can return it.
         self._pending_output: ModelRunnerOutput | None = None
+        self._hook_seq_lens: list[int] | None = None
 
         # Prefix cache for shared prompt reuse
         self._prefix_cache: PrefixCacheManager | None = None
@@ -1001,6 +1003,20 @@ class MetalModelRunner:
         # mlx-lm returns logits directly
         return model_output
 
+    def _run_model_forward(
+        self,
+        input_ids: mx.array,
+        cache: Any,
+        seq_lens: list[int] | None = None,
+    ) -> Any:
+        """Run the model while exposing per-request sequence lengths for hooks."""
+        self._hook_seq_lens = list(seq_lens) if seq_lens is not None else None
+        try:
+            with set_metal_forward_context(self.vllm_config, self._hook_seq_lens):
+                return self.model(input_ids, cache=cache)
+        finally:
+            self._hook_seq_lens = None
+
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         """Get KV cache specification.
 
@@ -1106,7 +1122,11 @@ class MetalModelRunner:
         # Run a small dummy inference (standard MLX path)
         try:
             dummy_tokens = mx.array([[1, 2, 3]], dtype=mx.int32)
-            output = self.model(dummy_tokens)
+            output = self._run_model_forward(
+                dummy_tokens,
+                cache=make_prompt_cache(self.model),
+                seq_lens=[int(dummy_tokens.shape[1])],
+            )
             logits = self._extract_logits(output)
             mx.eval(logits)
             logger.info("Model warm-up complete")
@@ -1334,14 +1354,18 @@ class MetalModelRunner:
             else:
                 # Cache miss: process prefix first, cache it, then last token
                 prefix_ids = mx.array([prefix], dtype=mx.int32)
-                _ = self.model(prefix_ids, cache=cache)
+                _ = self._run_model_forward(prefix_ids, cache=cache, seq_lens=[len(prefix)])
                 self._prefix_cache.insert(prefix, cache)
                 cached_prefix_len = len(prefix)
 
         # Prefill: process remaining tokens (always at least the last token)
         tokens_to_process = token_ids[cached_prefix_len:]
         input_ids = mx.array([tokens_to_process], dtype=mx.int32)
-        model_output = self.model(input_ids, cache=cache)
+        model_output = self._run_model_forward(
+            input_ids,
+            cache=cache,
+            seq_lens=[len(tokens_to_process)],
+        )
 
         logits = self._extract_logits(model_output)
 
@@ -1419,7 +1443,11 @@ class MetalModelRunner:
         batched_input = mx.array(last_tokens, dtype=mx.int32)[:, None]
 
         # === SINGLE FORWARD PASS FOR ALL REQUESTS ===
-        model_output = self.model(batched_input, cache=batch_cache)
+        model_output = self._run_model_forward(
+            batched_input,
+            cache=batch_cache,
+            seq_lens=[1] * batch_size,
+        )
         logits = self._extract_logits(model_output)
 
         # Extract next token logits
@@ -1502,7 +1530,11 @@ class MetalModelRunner:
             last_token = state.token_ids[-1] if state.token_ids else 0
             input_ids = mx.array([[last_token]], dtype=mx.int32)
 
-            model_output = self.model(input_ids, cache=state.cache)
+            model_output = self._run_model_forward(
+                input_ids,
+                cache=state.cache,
+                seq_lens=[1],
+            )
             logits = self._extract_logits(model_output)
             last_logits = logits[:, -1, :]
 
@@ -1589,7 +1621,11 @@ class MetalModelRunner:
         # - writes K/V to MPS paged cache via reshape_and_cache
         input_ids = mx.array([token_ids], dtype=mx.int32)
         try:
-            model_output = self.model(input_ids, cache=offset_caches)
+            model_output = self._run_model_forward(
+                input_ids,
+                cache=offset_caches,
+                seq_lens=[len(token_ids)],
+            )
             logits = self._extract_logits(model_output)
             last_logits = logits[:, -1, :]
         finally:
@@ -1669,7 +1705,11 @@ class MetalModelRunner:
         offset_caches = [OffsetCache(0) for _ in range(self.num_layers)]
         input_ids = mx.array([all_token_ids], dtype=mx.int32)
         try:
-            model_output = self.model(input_ids, cache=offset_caches)
+            model_output = self._run_model_forward(
+                input_ids,
+                cache=offset_caches,
+                seq_lens=[len(token_ids) for _, token_ids, _, _, _, _ in pack_reqs],
+            )
             logits = self._extract_logits(model_output)
         finally:
             clear_context()
@@ -1830,7 +1870,11 @@ class MetalModelRunner:
         # - writes new K/V to MPS paged cache via reshape_and_cache
         # - reads all cached K/V via paged_attention_v1 (zero-copy)
         try:
-            model_output = self.model(batched_input, cache=offset_caches)
+            model_output = self._run_model_forward(
+                batched_input,
+                cache=offset_caches,
+                seq_lens=[1] * batch_size,
+            )
             logits = self._extract_logits(model_output)
             next_token_logits = logits[:, -1, :]
         finally:

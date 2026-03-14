@@ -274,6 +274,7 @@ class MetalKernelPagedAttentionWrapper(nn.Module):
         object.__setattr__(self, "_mk_layer_idx", layer_idx)
         object.__setattr__(self, "_mk_kv_cache", kv_cache)
         object.__setattr__(self, "_mk_block_size", block_size)
+        self.attn = _PagedAttentionHookTap()
 
     def __call__(self, x: mx.array, mask: Any = None, cache: Any = None) -> mx.array:
         ctx = get_context()
@@ -306,6 +307,7 @@ class MetalKernelPagedAttentionWrapper(nn.Module):
         queries = queries.transpose(0, 2, 1, 3)
         keys = keys.transpose(0, 2, 1, 3)
         values = values.transpose(0, 2, 1, 3)
+        self.attn(queries, keys, values)
 
         if ctx.is_prefill:
             return _metal_kernel_prefill_attention(
@@ -320,6 +322,18 @@ class MetalKernelPagedAttentionWrapper(nn.Module):
 # ---------------------------------------------------------------------------
 # Model patching
 # ---------------------------------------------------------------------------
+
+
+class _PagedAttentionHookTap(nn.Module):
+    """Hook-only module so Metal wrappers expose ``self_attn.attn``."""
+
+    def __call__(
+        self,
+        queries: mx.array,
+        keys: mx.array,
+        values: mx.array,
+    ) -> tuple[mx.array, mx.array, mx.array]:
+        return queries, keys, values
 
 
 def patch_model_attention_metal_kernel(
